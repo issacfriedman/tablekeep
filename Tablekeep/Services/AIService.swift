@@ -7,6 +7,7 @@ enum AIServiceError: LocalizedError {
     case invalidEndpoint
     case rejected(String)
     case invalidResponse
+    case responseNotFound
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +15,7 @@ enum AIServiceError: LocalizedError {
         case .invalidEndpoint: "The AI endpoint in Settings is not a valid URL."
         case .rejected(let message): message
         case .invalidResponse: "The AI response could not be validated. Your original recipe images and saved data remain unchanged."
+        case .responseNotFound: "The saved AI background job is no longer available. Please try the request again."
         }
     }
 }
@@ -23,6 +25,7 @@ actor AIService {
     private static let backgroundJobsKey = "tablekeep.ai.backgroundResponses"
     private var backgroundResponses: [String: String] =
         UserDefaults.standard.dictionary(forKey: backgroundJobsKey) as? [String: String] ?? [:]
+    private var inFlightBackgroundJobs: [String: Task<[String: Any], Error>] = [:]
 
     func extractRecipe(images: [UIImage], key: String, endpoint: String, model: String) async throws -> RecipePayload {
         let prompt = """
@@ -269,53 +272,20 @@ actor AIService {
             "reasoning": ["effort": "low"],
             "text": ["verbosity": "low"],
             "max_output_tokens": 900,
-            "stream": true,
             "store": false
         ]
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 120
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse else { throw AIServiceError.invalidResponse }
-                    guard (200..<300).contains(http.statusCode) else {
-                        var responseData = Data()
-                        for try await byte in bytes { responseData.append(byte) }
-                        let object = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any]
-                        let error = object?["error"] as? [String: Any]
-                        throw AIServiceError.rejected((error?["message"] as? String) ?? "AI request failed with status \(http.statusCode).")
-                    }
-
-                    for try await line in bytes.lines {
-                        try Task.checkCancellation()
-                        guard line.hasPrefix("data:") else { continue }
-                        let value = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                        if value == "[DONE]" { break }
-                        guard let data = value.data(using: .utf8),
-                              let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              let type = event["type"] as? String else { continue }
-
-                        switch type {
-                        case "response.output_text.delta":
-                            if let delta = event["delta"] as? String { continuation.yield(delta) }
-                        case "error":
-                            let error = event["error"] as? [String: Any]
-                            throw AIServiceError.rejected((error?["message"] as? String) ?? "The live assistant connection failed.")
-                        case "response.failed":
-                            let response = event["response"] as? [String: Any]
-                            let error = response?["error"] as? [String: Any]
-                            throw AIServiceError.rejected((error?["message"] as? String) ?? "The live assistant could not answer.")
-                        default:
-                            continue
-                        }
-                    }
+                    let object = try await self.perform(
+                        body: body,
+                        key: key,
+                        endpoint: url.absoluteString,
+                        timeout: 120
+                    )
+                    try Task.checkCancellation()
+                    continuation.yield(try self.outputText(from: object))
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish()
@@ -453,24 +423,61 @@ actor AIService {
         requestBody["store"] = true
         let fingerprint = try Self.requestFingerprint(body: requestBody, endpoint: endpoint)
 
+        if let existing = inFlightBackgroundJobs[fingerprint] {
+            return try await existing.value
+        }
+
+        let job = Task {
+            try await self.executeBackgroundResponse(
+                requestBody: requestBody,
+                fingerprint: fingerprint,
+                key: key,
+                endpoint: endpoint,
+                timeout: timeout
+            )
+        }
+        inFlightBackgroundJobs[fingerprint] = job
+        do {
+            let result = try await job.value
+            inFlightBackgroundJobs.removeValue(forKey: fingerprint)
+            return result
+        } catch {
+            inFlightBackgroundJobs.removeValue(forKey: fingerprint)
+            throw error
+        }
+    }
+
+    private func executeBackgroundResponse(
+        requestBody: [String: Any],
+        fingerprint: String,
+        key: String,
+        endpoint: URL,
+        timeout: TimeInterval
+    ) async throws -> [String: Any] {
+
         var object: [String: Any]
         if let responseID = backgroundResponses[fingerprint] {
             do {
                 object = try await retrieveResponse(responseID, key: key, endpoint: endpoint, timeout: timeout)
-            } catch {
+            } catch AIServiceError.responseNotFound {
                 backgroundResponses.removeValue(forKey: fingerprint)
                 persistBackgroundResponses()
-                throw error
+                object = try await startBackgroundResponse(
+                    requestBody: requestBody,
+                    fingerprint: fingerprint,
+                    key: key,
+                    endpoint: endpoint,
+                    timeout: timeout
+                )
             }
         } else {
-            let lease = await BackgroundExecutionLease.acquire(name: "Start Tablekeep AI job")
-            defer { Task { await lease.end() } }
-            object = try await send(body: requestBody, key: key, url: endpoint, timeout: min(timeout, 60))
-            guard let responseID = object["id"] as? String, !responseID.isEmpty else {
-                throw AIServiceError.invalidResponse
-            }
-            backgroundResponses[fingerprint] = responseID
-            persistBackgroundResponses()
+            object = try await startBackgroundResponse(
+                requestBody: requestBody,
+                fingerprint: fingerprint,
+                key: key,
+                endpoint: endpoint,
+                timeout: timeout
+            )
         }
 
         while let status = object["status"] as? String, status == "queued" || status == "in_progress" {
@@ -491,6 +498,24 @@ actor AIService {
         }
 
         backgroundResponses.removeValue(forKey: fingerprint)
+        persistBackgroundResponses()
+        return object
+    }
+
+    private func startBackgroundResponse(
+        requestBody: [String: Any],
+        fingerprint: String,
+        key: String,
+        endpoint: URL,
+        timeout: TimeInterval
+    ) async throws -> [String: Any] {
+        let lease = await BackgroundExecutionLease.acquire(name: "Start Tablekeep AI job")
+        defer { Task { await lease.end() } }
+        let object = try await send(body: requestBody, key: key, url: endpoint, timeout: min(timeout, 60))
+        guard let responseID = object["id"] as? String, !responseID.isEmpty else {
+            throw AIServiceError.invalidResponse
+        }
+        backgroundResponses[fingerprint] = responseID
         persistBackgroundResponses()
         return object
     }
@@ -518,6 +543,7 @@ actor AIService {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw AIServiceError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 404 { throw AIServiceError.responseNotFound }
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let error = object?["error"] as? [String: Any]
             throw AIServiceError.rejected((error?["message"] as? String) ?? "AI request failed with status \(http.statusCode).")

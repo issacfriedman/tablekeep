@@ -343,6 +343,33 @@ final class AIRecipeIntelligenceTests: XCTestCase {
         XCTAssertNil(AIService.siblingEndpoint(from: "http://api.openai.com/v1/responses", resource: "embeddings"))
     }
 
+    func testBackgroundRequestFingerprintIsStableForEquivalentJSON() throws {
+        let endpoint = try XCTUnwrap(URL(string: "https://api.openai.com/v1/responses"))
+        let first: [String: Any] = [
+            "model": "gpt-5.6",
+            "input": ["prompt": "Read this recipe", "pages": [1, 2]],
+            "background": true
+        ]
+        let reordered: [String: Any] = [
+            "background": true,
+            "input": ["pages": [1, 2], "prompt": "Read this recipe"],
+            "model": "gpt-5.6"
+        ]
+
+        XCTAssertEqual(
+            try AIService.requestFingerprint(body: first, endpoint: endpoint),
+            try AIService.requestFingerprint(body: reordered, endpoint: endpoint)
+        )
+    }
+
+    func testBackgroundRequestFingerprintChangesWithPaidWork() throws {
+        let endpoint = try XCTUnwrap(URL(string: "https://api.openai.com/v1/responses"))
+        let first = try AIService.requestFingerprint(body: ["input": "salmon"], endpoint: endpoint)
+        let second = try AIService.requestFingerprint(body: ["input": "tuna"], endpoint: endpoint)
+
+        XCTAssertNotEqual(first, second)
+    }
+
     @MainActor
     func testRecipeEmbeddingRoundTripsAndRanksLocally() {
         let fish = RecipeRecord(payload: RecipePayload(title: "Lemon Salmon"))

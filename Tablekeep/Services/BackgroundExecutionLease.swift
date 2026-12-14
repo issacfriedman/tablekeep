@@ -21,9 +21,4 @@ final class BackgroundExecutionLease {
         identifier = .invalid
     }
 
-    deinit {
-        if identifier != .invalid {
-            UIApplication.shared.endBackgroundTask(identifier)
-        }
-    }
 }

@@ -32,6 +32,8 @@
 	<string>Tablekeep uses the microphone for live voice conversations with the recipe cooking assistant.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Tablekeep imports recipe cards and fridge photos you choose.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>

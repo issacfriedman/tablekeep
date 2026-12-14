@@ -2,6 +2,9 @@ import Foundation
 import Observation
 import UserNotifications
 import AVFoundation
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
 #if canImport(AlarmKit)
 import AlarmKit
 import SwiftUI
@@ -56,6 +59,9 @@ final class TimerManager {
         #if canImport(AlarmKit)
         if #available(iOS 26.0, *) { Task { await observeSystemAlarms() } }
         #endif
+        #if canImport(ActivityKit)
+        Task { await reconcileLiveActivities() }
+        #endif
     }
 
     func tick(at date: Date = Date()) {
@@ -66,6 +72,13 @@ final class TimerManager {
         if !newlyFinished.isEmpty {
             ringingTimerIDs.formUnion(newlyFinished)
             alarmAudio.start()
+            #if canImport(ActivityKit)
+            for id in newlyFinished {
+                if let timer = timers.first(where: { $0.id == id }) {
+                    Task { await updateLiveActivity(for: timer) }
+                }
+            }
+            #endif
         }
     }
 
@@ -83,15 +96,28 @@ final class TimerManager {
             timer = timers[index]
             persist()
         }
+        #if canImport(ActivityKit)
+        if !usesSystemAlarm { Task { await startLiveActivity(for: timer) } }
+        #endif
         await refreshNotificationStatus()
     }
 
     func pause(_ id: UUID) {
         guard let index = timers.firstIndex(where: { $0.id == id }) else { return }
-        timers[index].pausedRemaining = timers[index].remaining(at: now)
+        timers[index].pausedRemaining = timers[index].remaining(at: Date())
         timers[index].endDate = nil
+        let timer = timers[index]
         ringingTimerIDs.remove(id)
-        stopScheduledAlert(id)
+        if timer.usesSystemAlarm == true {
+            #if canImport(AlarmKit)
+            if #available(iOS 26.0, *) { try? AlarmManager.shared.pause(id: id) }
+            #endif
+        } else {
+            stopNotification(id)
+            #if canImport(ActivityKit)
+            Task { await updateLiveActivity(for: timer) }
+            #endif
+        }
         stopAudioIfPossible()
         persist()
     }
@@ -100,7 +126,26 @@ final class TimerManager {
         guard let index = timers.firstIndex(where: { $0.id == id }), let remaining = timers[index].pausedRemaining, remaining > 0 else { return }
         timers[index].pausedRemaining = nil
         timers[index].endDate = Date().addingTimeInterval(remaining)
-        timers[index].usesSystemAlarm = await schedule(timers[index])
+        if timers[index].usesSystemAlarm == true {
+            #if canImport(AlarmKit)
+            if #available(iOS 26.0, *) {
+                do {
+                    try AlarmManager.shared.resume(id: id)
+                } catch {
+                    timers[index].usesSystemAlarm = await schedule(timers[index])
+                }
+            } else {
+                timers[index].usesSystemAlarm = await schedule(timers[index])
+            }
+            #else
+            timers[index].usesSystemAlarm = await schedule(timers[index])
+            #endif
+        } else {
+            timers[index].usesSystemAlarm = await schedule(timers[index])
+            #if canImport(ActivityKit)
+            if timers[index].usesSystemAlarm != true { await updateLiveActivity(for: timers[index]) }
+            #endif
+        }
         persist()
     }
 
@@ -108,6 +153,9 @@ final class TimerManager {
         timers.removeAll { $0.id == id }
         ringingTimerIDs.remove(id)
         stopScheduledAlert(id)
+        #if canImport(ActivityKit)
+        Task { await endLiveActivity(id: id) }
+        #endif
         stopAudioIfPossible()
         persist()
     }
@@ -132,6 +180,9 @@ final class TimerManager {
             timers[index].usesSystemAlarm = await schedule(timer)
             persist()
         }
+        #if canImport(ActivityKit)
+        if timers[index].usesSystemAlarm != true { await updateLiveActivity(for: timers[index]) }
+        #endif
     }
 
     func refreshNotificationStatus() async {
@@ -187,13 +238,20 @@ final class TimerManager {
                 let stop = AlarmButton(text: "Stop", textColor: .white, systemImageName: "stop.fill")
                 alert = AlarmPresentation.Alert(title: title, stopButton: stop)
             }
+            let pause = AlarmButton(text: "Pause", textColor: .orange, systemImageName: "pause.fill")
+            let resume = AlarmButton(text: "Resume", textColor: .orange, systemImageName: "play.fill")
             let attributes = AlarmAttributes<TablekeepAlarmMetadata>(
-                presentation: AlarmPresentation(alert: alert),
+                presentation: AlarmPresentation(
+                    alert: alert,
+                    countdown: AlarmPresentation.Countdown(title: title, pauseButton: pause),
+                    paused: AlarmPresentation.Paused(title: "Timer paused", resumeButton: resume)
+                ),
                 metadata: TablekeepAlarmMetadata(label: timer.label, recipeID: timer.recipeID),
                 tintColor: .orange
             )
-            let configuration = AlarmManager.AlarmConfiguration<TablekeepAlarmMetadata>.alarm(
-                schedule: .fixed(endDate), attributes: attributes
+            let configuration = AlarmManager.AlarmConfiguration<TablekeepAlarmMetadata>.timer(
+                duration: endDate.timeIntervalSinceNow,
+                attributes: attributes
             )
             _ = try await manager.schedule(id: timer.id, configuration: configuration)
             return true
@@ -204,14 +262,18 @@ final class TimerManager {
     #endif
 
     private func stopScheduledAlert(_ id: UUID) {
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id.uuidString])
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id.uuidString])
+        stopNotification(id)
         #if canImport(AlarmKit)
         if #available(iOS 26.0, *) {
             try? AlarmManager.shared.stop(id: id)
             try? AlarmManager.shared.cancel(id: id)
         }
         #endif
+    }
+
+    private func stopNotification(_ id: UUID) {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id.uuidString])
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id.uuidString])
     }
 
     #if canImport(AlarmKit)
@@ -237,6 +299,55 @@ final class TimerManager {
         UserDefaults.standard.set(try? JSONEncoder().encode(timers), forKey: storageKey)
     }
 
+    #if canImport(ActivityKit)
+    private func reconcileLiveActivities() async {
+        let known = Dictionary(uniqueKeysWithValues: timers.map { ($0.id, $0) })
+        for activity in Activity<TablekeepTimerActivityAttributes>.activities {
+            guard let timer = known[activity.attributes.timerID], timer.usesSystemAlarm != true else {
+                await activity.end(nil, dismissalPolicy: .immediate)
+                continue
+            }
+            await updateLiveActivity(for: timer)
+        }
+        for timer in timers where timer.usesSystemAlarm != true && timer.remaining() > 0 {
+            if !Activity<TablekeepTimerActivityAttributes>.activities.contains(where: { $0.attributes.timerID == timer.id }) {
+                await startLiveActivity(for: timer)
+            }
+        }
+    }
+
+    private func startLiveActivity(for timer: KitchenTimer) async {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled,
+              !Activity<TablekeepTimerActivityAttributes>.activities.contains(where: { $0.attributes.timerID == timer.id }) else { return }
+        let attributes = TablekeepTimerActivityAttributes(timerID: timer.id, label: timer.label, recipeID: timer.recipeID)
+        let state = TablekeepTimerActivityAttributes.ContentState(
+            endDate: timer.endDate,
+            pausedRemaining: timer.pausedRemaining,
+            isFinished: timer.isFinished()
+        )
+        let content = ActivityContent(state: state, staleDate: timer.endDate)
+        _ = try? Activity.request(attributes: attributes, content: content, pushType: nil)
+    }
+
+    private func updateLiveActivity(for timer: KitchenTimer) async {
+        guard let activity = Activity<TablekeepTimerActivityAttributes>.activities.first(where: { $0.attributes.timerID == timer.id }) else {
+            await startLiveActivity(for: timer)
+            return
+        }
+        let state = TablekeepTimerActivityAttributes.ContentState(
+            endDate: timer.endDate,
+            pausedRemaining: timer.pausedRemaining,
+            isFinished: timer.isFinished()
+        )
+        await activity.update(ActivityContent(state: state, staleDate: timer.endDate))
+    }
+
+    private func endLiveActivity(id: UUID) async {
+        guard let activity = Activity<TablekeepTimerActivityAttributes>.activities.first(where: { $0.attributes.timerID == id }) else { return }
+        await activity.end(nil, dismissalPolicy: .immediate)
+    }
+    #endif
+
     private var testDurationOverride: TimeInterval? {
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("-ui-testing"),
@@ -246,14 +357,6 @@ final class TimerManager {
         return value
     }
 }
-
-#if canImport(AlarmKit)
-@available(iOS 26.0, *)
-private struct TablekeepAlarmMetadata: AlarmMetadata {
-    let label: String
-    let recipeID: UUID?
-}
-#endif
 
 @MainActor
 private final class KitchenAlarmAudio {
